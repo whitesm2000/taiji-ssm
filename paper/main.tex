@@ -1,0 +1,366 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage[numbers,sort&compress]{natbib}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=teal!70!black,
+  urlcolor=blue!70!black
+}
+
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+\emergencystretch=2.0em
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\title{\textbf{Taiji-SSM and Dual-Polarity Ying Attention:}\\[0.25em]
+\large Unitary $SO(2)$ Phase-Locked Recurrence and Opposite-Polarity Attention for\\
+Extrapolative Sequence Modeling}
+
+\author{Ju-un (Julian) Park\\
+\small Independent Researcher\\
+\small \texttt{https://github.com/whitesm2000/taiji-ssm}}
+
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Modern sequence models expose a sharp structural divide: real-diagonal linear state-space models (SSMs) such as Mamba-2 train rapidly via parallel scans yet collapse on cyclic state-tracking tasks outside their training horizon, whereas standard causal softmax attention excels at associative retrieval yet degrades severely under length extrapolation and proactive interference. Inspired by polarity-transition geometry from classical \emph{I Ching} (\emph{Yi Jing}) dynamics---specifically continuous polarity rotation (\emph{Taiji}), self-limiting saturation drift (\emph{Wu Ji Bi Fan}), and opposite-polarity correspondence (\emph{Ying})---we conduct an eight-wave controlled empirical study translating these principles into differentiable neural primitives. First, we diagnose why a naive 1D scalar polarity-inversion cell (\texttt{YiCell-V1}) fails catastrophically on selective memory (57.5\% token accuracy, 4.4\% sequence exactness) due to a multiplicative zero-crossing dead zone at $f = 0.5$ and a partial-discharge fixed-point trap. Lifting polarity onto a strictly norm-preserving 2D $SO(2)$ rotation (\texttt{Taiji-Continuous}) resolves both pathologies, achieving \textbf{88.59\%} ($82.75\%$ tail) on $4\times$ out-of-distribution (OOD) hidden threshold reversal---beating LRU (72.82\% / 52.77\%), LSTM (72.73\% / 56.71\%), GRU (67.65\% / 50.15\%), RoPE Transformer (62.71\% / 48.61\%), and official Mamba-2 (59.91\% / 49.61\%)---and ranking \#1 across all 9 tested architectures on 32-step closed-loop real human walking IMU rollouts (UCI HAR: $\text{MSE}_{32}=1.0949$, $\cos=0.5758$). Second, to close the GPU training-speed gap without sacrificing closed-loop nonlinearity, we develop both an $O(\log T)$ Hillis--Steele complex $SO(2)$ parallel scan (\texttt{Taiji-SSM}) and a custom SRAM-resident Triton GPU kernel (\texttt{TaijiPLL}, forward/backward verified to $2.38\times 10^{-7}$ / $5.72\times 10^{-6}$ against FP32 autograd). Third, we introduce FlashAttention-compatible \emph{Dual-Polarity Ying Attention}, which augments attractive attention $\mathrm{softmax}(+S)V$ with an opposite-polarity branch $\lambda_h\,\mathrm{softmax}(-S)(JV)$ using only $H$ extra scalars per layer. At 16M parameters (8 layers, official 100\,MB \texttt{enwik8}, 3 seeds on NVIDIA Hopper), \texttt{Hybrid-TaijiPLL-Ying} matches official \texttt{Hybrid-Mamba2-Attn} within $0.0015$ BPC in-distribution ($1.4182$ vs.\ $1.4167$) and $0.0066$ BPC at $4\times$ OOD length $T=2048$ ($1.4007$ vs.\ $1.3941$) while achieving \textbf{1.09$\times$--1.13$\times$ higher warm steady-state throughput} ($648\text{K}$ vs.\ $595\text{K}$ / $575\text{K}$ tok/s; \texttt{Hybrid-TaijiPLL-Std} reaches \textbf{1.20$\times$} at $713\text{K}$ tok/s, and standalone \texttt{TaijiPLL-8L} reaches \textbf{1.38$\times$} over \texttt{Mamba2-8L}), while outperforming pure RoPE ($2.2266$) and Differential Transformers ($2.8980$) at $4\times$ length. On $2\times$ OOD proactive interference and multi-query associative recall, \texttt{Hybrid-SSM-Ying} reaches \textbf{97.95\%} PI-KV (vs.\ 93.95\% Differential Transformer, 17.87\% Cog Attention) and \textbf{88.77--90.74\%} MQAR (vs.\ 82.53\% Differential Transformer, 6.58\% Cog Attention). We report all negative results and ablations transparently, including why standalone diagonal \texttt{TaijiPLL-8L} trails \texttt{Mamba2-8L}, why per-head RMSNorm + zero-init $\lambda$ trades short-horizon LM BPC for retrieval accuracy, and how a controlled ablation reveals that opposite-polarity softmax drives the retrieval gains even without symplectic $J$.
+\end{abstract}
+
+%==============================================================================
+\section{Introduction}
+%==============================================================================
+
+Efficient sequence modeling currently sits across a tension between three desirable properties: (i)~\emph{cyclic state tracking} over horizons longer than training, (ii)~\emph{associative retrieval under interference}, and (iii)~\emph{high hardware throughput} on modern GPUs. Pure Transformers with rotary position embeddings (RoPE)~\cite{vaswani2017attention,su2021roformer} achieve strong in-distribution perplexity and fast FlashAttention-2 training~\cite{dao2024flashattention2}, yet struggle on algorithmic state tracking~\cite{merrill2024illusion} and degrade sharply when evaluated at $4\times$ sequence length. Conversely, modern structured state-space models such as Mamba~\cite{gu2023mamba}, Mamba-2~\cite{dao2024mamba2}, and Linear Recurrent Units (LRU)~\cite{orvieto2023lru} achieve linear-time inference and strong language modeling, but real-diagonal linear recurrences cannot faithfully track cyclic phase inversions or hidden nonlinear thresholds~\cite{merrill2024illusion}. Meanwhile, recent dual-branch attention mechanisms---Differential Transformer~\cite{ye2025difftransformer} and Cog Attention~\cite{lv2025cogattention}---improve retrieval or negative weighting, yet either degrade under $4\times$ length extrapolation or destabilize hybrid SSM stacks.
+
+We ask whether three elementary geometric ideas abstracted from classical \emph{I Ching} (\emph{Yi Jing}) polarity-change dynamics yield mathematically clean, hardware-efficient neural building blocks when subjected to rigorous controlled experimentation:
+\begin{enumerate}
+    \item \textbf{Unitary 2D Phase Transition (\emph{Taiji}):} Rather than flipping a scalar state across zero on a 1D interval $[-1, 1]$ (where mid-transition annihilates magnitude), polarity transitions should traverse an orthogonal $90^\circ$ quadrature channel on the $SO(2)$ circle, preserving state norm $\|R(\Delta\phi)\mathbf{h}\|_2 = \|\mathbf{h}\|_2$ at every angle.
+    \item \textbf{Amplitude-Coupled Saturation Drift (\emph{Wu Ji Bi Fan}):} Extreme state amplitude $r^2 = s^2 + c^2$ feeds back linearly into phase velocity ($\Delta\phi_t \leftarrow \Delta\phi_t + \alpha r_t^2$), creating a smooth self-limiting return bias without brittle hard thresholds.
+    \item \textbf{Dual-Polarity Attention (\emph{Ying}):} In attention layers, rather than attending solely to maximally aligned keys ($\mathrm{softmax}(+QK^\top/\sqrt{d})$), a second FlashAttention-compatible branch attends to \emph{anti-aligned} keys ($\mathrm{softmax}(-QK^\top/\sqrt{d})$) through an optional $90^\circ$ symplectic rotation $J$, adding only one learned scalar $\lambda_h$ per head.
+\end{enumerate}
+
+Rather than assuming these intuitions work, we evaluate every component through an eight-wave experimental ladder with parameter matching, multi-seed reporting, negative-result diagnosis, and head-to-head comparisons against GRU~\cite{cho2014gru}, LSTM~\cite{hochreiter1997lstm}, RoPE Transformer~\cite{su2021roformer}, LRU~\cite{orvieto2023lru}, Differential Transformer~\cite{ye2025difftransformer}, Cog Attention~\cite{lv2025cogattention}, and official CUDA Mamba-2~\cite{dao2024mamba2}.
+
+\paragraph{Contributions.}
+\begin{itemize}
+    \item \textbf{Failure diagnosis and unitary lift (Section~\ref{sec:method_taiji}):} We prove and empirically verify why 1D multiplicative sign-flipping (\texttt{YiCell-V1}) collapses on selective memory via a zero-crossing dead zone and partial-discharge trap, and show that lifting to 2D $SO(2)$ (\texttt{Taiji-Continuous}) jumps Selective Copy from 57.5\% to 97.2\% and achieves state-of-the-art $4\times$ OOD hidden threshold reversal (88.59\% vs.\ 59.91\% Mamba-2, 72.82\% LRU) and real human walking IMU forecasting (UCI HAR).
+    \item \textbf{Hardware-efficient GPU kernels (Section~\ref{sec:method_gpu}):} We derive an exact $O(\log T)$ real-arithmetic Hillis--Steele complex $SO(2)$ parallel scan (\texttt{Taiji-SSM}, $5.8\times$ faster than recurrent \texttt{Taiji} on Apple Silicon MPS and $7.6\times$ faster than CPU \texttt{Taiji}) and a hand-written SRAM-resident Triton CUDA kernel for closed-loop nonlinear \texttt{TaijiPLL} (forward/backward verified to $2.38\times 10^{-7}$ / $5.72\times 10^{-6}$), achieving $1.38\times$ higher warm steady-state Hopper throughput than official CUDA \texttt{Mamba2-8L} ($623\text{K}$ vs.\ $452\text{K}$ tok/s).
+    \item \textbf{FlashAttention-compatible Dual-Polarity \emph{Ying} Attention (Section~\ref{sec:method_ying}):} Using $(-Q)K^\top = -(QK^\top)$, \emph{Ying} runs with zero $T\times T$ materialization and only $H$ scalar parameters per layer, improving 16M \texttt{enwik8} $4\times$ OOD BPC across 3/3 seeds in \texttt{Hybrid-TaijiPLL-Ying}, achieving the best overall OOD score ($1.3919$ BPC) when paired with Mamba-2, and beating Differential Transformer and Cog Attention on $2\times$ OOD PI-KV ($97.95\%$) and MQAR ($88.77$--$90.74\%$).
+    \item \textbf{Transparent negative results and ablations (Section~\ref{sec:limitations}):} We document chunk-boundary phase aliasing (\texttt{Taiji-Chunked}), the standalone associative-state gap between diagonal \texttt{TaijiPLL-8L} and \texttt{Mamba2-8L}, static-hold drift of $\alpha r^2$ on non-Abelian $S_4$, the 1.5M LM trade-off of per-head RMSNorm + zero-init $\lambda$, and our \texttt{Ying-NoJ} vs.\ \texttt{Ying-J} ablation isolating the exact source of retrieval gains.
+\end{itemize}
+
+%==============================================================================
+\section{Methods}
+%==============================================================================
+
+\subsection{Why 1D Polarity Inversion Fails: Zero-Crossing Dead Zone}
+\label{sec:method_taiji}
+
+A natural first attempt to build an instability-driven polarity cell (\texttt{YiCell-V1}) couples a scalar polarity $s_t \in [-1, 1]$ with a soft-capped nonnegative tension accumulator $u_t \ge 0$:
+\begin{align}
+u^{\text{pre}}_t &= 2\theta \tanh\!\left(\frac{\gamma_t u_{t-1} + \Delta u_t + \alpha s_{t-1}^2}{2\theta}\right), \qquad
+f_t = \sigma\!\bigl(\beta(u^{\text{pre}}_t - \theta)\bigr), \label{eq:v1_u} \\
+u_t &= (1 - f_t) u^{\text{pre}}_t, \qquad
+s_t = (1 - z_t)\bigl((1 - 2f_t) s_{t-1}\bigr) + z_t \tilde{s}_t. \label{eq:v1_s}
+\end{align}
+This 1D formulation suffers from two structural flaws:
+\begin{proposition}[1D Zero-Crossing Dead Zone and Partial-Discharge Trap]
+In \texttt{YiCell-V1}, whenever the soft flip gate takes an intermediate value $f_t \approx \frac{1}{2}$, the multiplicative retention factor $(1 - 2f_t) \to 0$ annihilates both the stored state $s_{t-1}$ and the gradient $\partial s_t / \partial s_{t-1}$. Furthermore, the proportional reset $u_t = (1 - f_t)u^{\text{pre}}_t$ admits a sticky partial-discharge fixed point near $u^{\text{pre}}_t \approx \theta$ where $f_t \approx \frac{1}{2}$ persists across steps, continuously erasing memory.
+\end{proposition}
+Figure~\ref{fig:v1_deadzone} confirms this failure empirically on Selective Copy: \texttt{YiCell-V1} collapses to $57.53\%$ token accuracy ($4.43\%$ exact sequence), whereas replacing the sign-flip factor $(1-2f_t)$ with a nonnegative decay $(1-f_t)$ (\texttt{YiCell-NoFlip}) immediately recovers $85.81\%$ token accuracy ($41.02\%$ sequence).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig1_v1_deadzone.png}
+\caption{\textbf{Diagnosis of 1D \texttt{YiCell-V1} failure.} Intermediate flip probabilities $f_t \approx 0.5$ collapse $(1-2f_t) \to 0$ and create a sticky partial-discharge trap, destroying long-horizon selective memory (57.5\% token accuracy, 4.4\% sequence exactness).}
+\label{fig:v1_deadzone}
+\end{figure}
+
+\subsection{2D Unitary \texorpdfstring{$SO(2)$}{SO(2)} Phase-Circle Recurrence (\texttt{TaijiCell})}
+
+To invert polarity smoothly \emph{without} passing through zero, we lift each scalar channel onto a 2D quadrature pair $(s_t, c_t) \in \mathbb{R}^2$ ($P$ pairs, total state dimension $2P$) governed by a strictly unitary $SO(2)$ rotation matrix $R(\Delta\phi_t)$:
+\begin{align}
+r_t^2 &= s_{t-1}^2 + c_{t-1}^2, \qquad
+\Delta\phi_t = \bigl(W_\phi [x_t;\, s_{t-1};\, c_{t-1}] + b_\phi\bigr) + \alpha \odot r_t^2, \label{eq:taiji_phi} \\
+\begin{bmatrix} s'_t \\ c'_t \end{bmatrix} &=
+\begin{bmatrix} \cos\Delta\phi_t & -\sin\Delta\phi_t \\ \sin\Delta\phi_t & \cos\Delta\phi_t \end{bmatrix}
+\begin{bmatrix} s_{t-1} \\ c_{t-1} \end{bmatrix}, \label{eq:taiji_rot} \\
+(s_t, c_t) &= (1 - z_t) \odot (s'_t, c'_t) + z_t \odot (\tilde{s}_t, \tilde{c}_t), \label{eq:taiji_mix}
+\end{align}
+where $z_t = \sigma(g_{z,t}) \in (0, 1)$, $(\tilde{s}_t, \tilde{c}_t) = (\tanh g_{s,t}, \tanh g_{c,t})$, and $\alpha = \mathrm{softplus}(\alpha_{\text{raw}}) \ge 0$ is a learned per-pair \emph{Wu Ji Bi Fan} saturation drift. Because $\|R(\Delta\phi)\mathbf{h}\|_2 = \|\mathbf{h}\|_2$ for \emph{all} $\Delta\phi \in \mathbb{R}$---including $\Delta\phi = \pi/2$---polarity inversion proceeds around the circle rather than through the origin (Figure~\ref{fig:taiji_orbits}). We denote Equations~\eqref{eq:taiji_phi}--\eqref{eq:taiji_mix} with dense state feedback $W_h$ as \texttt{Taiji-Continuous}, its $\alpha \equiv 0$ ablation as \texttt{Taiji-Cont-NoSat}, and its $\Delta\phi \equiv 0$ ablation as \texttt{Taiji-Cont-NoRot}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig2_taiji_orbits.png}
+\caption{\textbf{Learned 2D $SO(2)$ phase circles in \texttt{Taiji-Continuous}.} Paired channels $(s_t, c_t)$ naturally organize onto circular quadrature orbits, allowing continuous polarity inversion and long-horizon phase integration without norm collapse.}
+\label{fig:taiji_orbits}
+\end{figure}
+
+\subsection{GPU Acceleration: Parallel-Scan \texttt{Taiji-SSM} and Fused Triton \texttt{TaijiPLL}}
+\label{sec:method_gpu}
+
+Dense sequential Python loops in \texttt{Taiji-Continuous} are bottlenecked on GPUs. We investigate three hardware-acceleration paths:
+
+\paragraph{1. Open-Loop $O(\log T)$ Parallel Scan (\texttt{Taiji-SSM}).}
+Dropping state-to-phase feedback ($W_h \to 0$, $\alpha \to 0$) turns Equations~\eqref{eq:taiji_rot}--\eqref{eq:taiji_mix} into a linear complex recurrence $h_t = a_t h_{t-1} + b_t$ with $a_t = (1-z_t)e^{i(\Delta\phi_t + \omega_0)}$ and $b_t = z_t(\tilde{s}_t + i\tilde{c}_t)$, preceded by a causal depthwise convolution ($k=4$) and followed by SwiGLU output gating. We implement an exact Hillis--Steele associative parallel scan~\cite{hillis1986scan} in real FP32 arithmetic (native on CUDA, Apple Silicon MPS, and CPU) matching sequential rollout to $1.79\times 10^{-7}$ max error, accelerating 4-layer \texttt{enwik8} training by $5.8\times$ on MPS ($41.5\text{ ms/step}$ vs.\ $239\text{ ms/step}$ recurrent MPS; $3.1\times$ faster than fused \texttt{nn.GRU}) and $7.57\times$ vs.\ CPU \texttt{Taiji-4L-ResLN} ($61.5\text{s}$ vs.\ $465.1\text{s}$).
+
+\paragraph{2. Boundary-Broadcast Chunking (\texttt{Taiji-Chunked}, Negative Result).}
+Attempting to restore nonlinear feedback by computing $\alpha r^2$ once per chunk of $C \in \{8, 16\}$ steps and broadcasting it across the inner parallel scan introduced severe phase-aliasing artifacts (Section~\ref{sec:exp_litmus}), proving that closed-loop phase feedback must execute per step.
+
+\paragraph{3. SRAM-Resident Closed-Loop Triton Kernel (\texttt{TaijiPLL}).}
+To retain \emph{per-step} nonlinear closed-loop dynamics at full GPU speed, we specialize state feedback to a per-pair phase-locked loop (PLL) inside a single parallel GEMM + custom Triton kernel:
+\begin{equation}
+\phi_t = g_{\phi,t} + w_s \odot s_{t-1} + w_c \odot c_{t-1} + \alpha \odot (s_{t-1}^2 + c_{t-1}^2),
+\label{eq:taiji_pll}
+\end{equation}
+followed by Equations~\eqref{eq:taiji_rot}--\eqref{eq:taiji_mix}. Because each pair $p \in \{1,\dots,P\}$ evolves independently across the scan once the parallel projection $[g_\phi, g_z, g_s, g_c, g_{\text{out}}] = W_{\text{in}}\mathrm{SiLU}(\mathrm{Conv1d}(\mathrm{LN}(x)))$ finishes, a single Triton thread block tiles $B \times \lceil P/64\rceil$ and holds $(s, c, w_s, w_c, \alpha)$ entirely in on-chip SRAM registers across all $T$ steps. We derive the exact analytical reverse-mode adjoint (Appendix~\ref{app:triton_bwd}) in a paired backward Triton kernel. On NVIDIA Hopper (H100/H200), \texttt{TaijiPLL} matches FP32 PyTorch autograd to $2.38\times 10^{-7}$ (forward) and $5.72\times 10^{-6}$ (worst of 9 gradients).
+
+\subsection{FlashAttention-Compatible Dual-Polarity \emph{Ying} Attention}
+\label{sec:method_ying}
+
+In standard causal attention, softmax weights are strictly nonnegative and concentrate on maximally aligned query--key pairs ($+QK^\top$). Inspired by \emph{Ying} (corresponding opposite-polarity coupling across trigram positions), we add a second attention branch driven by \emph{anti-aligned} logits $-QK^\top$:
+\begin{equation}
+\mathrm{Attn}_{\text{Ying}}(Q, K, V) = \mathrm{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_h}} + M\right) V + \lambda_h\,\mathrm{softmax}\!\left(\frac{-Q K^\top}{\sqrt{d_h}} + M\right) (J V),
+\label{eq:ying_attn}
+\end{equation}
+where $M$ is the causal mask, $\lambda_h \in \mathbb{R}$ is a learned scalar per head (only $H$ extra parameters per attention layer; 32 total in an 8-layer 1:1 hybrid), and $J(v_1, v_2) = (-v_2, v_1)$ is the orthogonal $90^\circ$ symplectic rotation ($J^2 = -I$, $\|Jv\|_2 = \|v\|_2$). Crucially, since $(-Q)K^\top = -(QK^\top)$, Equation~\eqref{eq:ying_attn} evaluates via two native FlashAttention-2~\cite{dao2024flashattention2} calls (\texttt{F.scaled\_dot\_product\_attention}) with $O(T)$ memory and zero $T\times T$ score materialization. In Section~\ref{sec:exp_ying_diag}, we also ablate $J$ (\texttt{Ying-NoJ}, setting $J \to I$) and add per-head RMSNorm following~\cite{ye2025difftransformer} for controlled retrieval benchmarks.
+
+%==============================================================================
+\section{Experiments}
+%==============================================================================
+
+All experiments use parameter-matched architectures (within $\pm 2\%$ of target across all suites except small-scale official \texttt{Mamba-2}, whose head-divisibility constraint places it at $48.2\text{K}$--$48.7\text{K}$ vs.\ $45\text{K}$ target, favoring \texttt{Mamba-2}), identical AdamW + cosine schedules, and 2--3 random seeds reporting mean $\pm$ std.
+
+\subsection{Waves 1--3: Small-Scale Synthetic OOD Dynamics and Non-Abelian Stress Tests}
+\label{sec:exp_small}
+
+At $\approx 45\text{K}$ parameters (3 seeds), we evaluate four synthetic tasks---Parity Flip-Flop ($T=32 \to 512$, $16\times$ OOD), Hidden Threshold Reversal (Task B: accumulate continuous inputs $x_t \in [0.05, 0.55]^2$ and flip polarity whenever hidden pressure crosses $K=(2.0, 3.5)$, $T=64 \to 256$, $4\times$ OOD), Selective Copy ($T=48$), and Van der Pol Relaxation Oscillator (50-step closed-loop rollout)---plus Wave 3 stress tests: Non-Abelian $S_4$ 24-state permutation composition ($T=24 \to 256$, $10.7\times$ OOD, $\approx 60\text{K}$ params), 120-step noisy coupled multi-frequency motion, and 150K 2-layer Tiny Shakespeare character LM with residual-LayerNorm (\texttt{ResLN}) confounder controls.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Waves 1--3 \& 7--8: Small-scale ($\approx 45\text{K}$, 3 seeds) synthetic OOD dynamics and real human walking IMU rollout (UCI HAR).} Best in \textbf{bold}. Task B evaluates $4\times$ OOD length ($T=256$ and final 64-step tail); UCI HAR evaluates 32-step closed-loop autoregressive rollout on held-out subjects. Small \texttt{Mamba-2} uses $48.2\text{K}$--$48.7\text{K}$ params due to \texttt{headdim} divisibility.}
+\label{tab:small_dynamics}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{Task B ($4\times$ OOD $T=256$)}} & \textbf{Sel.\ Copy} & \multicolumn{3}{c}{\textbf{UCI HAR Walking 32-Step Rollout}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-4} \cmidrule(lr){5-7}
+\textbf{Model ($\approx 45\text{K}$)} & Acc (\%) $\uparrow$ & Tail (\%) $\uparrow$ & Seq (\%) $\uparrow$ & $\text{MSE}_{1}$ $\downarrow$ & $\text{MSE}_{32}$ $\downarrow$ & $\cos$ $\uparrow$ \\
+\midrule
+\texttt{YiCell-V1} (1D flip) & 65.72 $\pm$ 1.74 & 50.47 $\pm$ 0.24 & 4.43 $\pm$ 4.88 & --- & --- & --- \\
+\texttt{TinyTransformer} (RoPE) & 62.71 $\pm$ 0.37 & 48.61 $\pm$ 1.03 & \textbf{94.40} $\pm$ 7.37 & 0.1386 & 1.2833 $\pm$ 0.0163 & 0.5210 $\pm$ 0.0090 \\
+\texttt{Mamba-2} (official, W8) & 59.91 $\pm$ 0.97 & 49.61 $\pm$ 0.07 & --- & 0.1064 & 1.3396 $\pm$ 0.0255 & 0.4713 $\pm$ 0.0068 \\
+\texttt{GRU} & 67.65 $\pm$ 3.43 & 50.15 $\pm$ 5.25 & 84.11 $\pm$ 7.11 & 0.0661 & 1.2268 $\pm$ 0.0104 & 0.4872 $\pm$ 0.0065 \\
+\texttt{LSTM} & 72.73 $\pm$ 1.55 & 56.71 $\pm$ 4.01 & 53.78 $\pm$ 1.64 & 0.0832 & 1.1083 $\pm$ 0.0271 & 0.5700 $\pm$ 0.0113 \\
+\texttt{LRU} (ICML 2023, W7) & 72.82 $\pm$ 2.31 & 52.77 $\pm$ 3.61 & --- & 0.1508 & 1.1988 $\pm$ 0.0333 & 0.5655 $\pm$ 0.0164 \\
+\midrule
+\texttt{Taiji-Cont-NoRot} (ablation) & 70.71 $\pm$ 2.52 & 50.26 $\pm$ 4.15 & --- & --- & --- & --- \\
+\texttt{Taiji-Cont-NoSat} ($\alpha=0$) & 87.44 $\pm$ 2.41 & 80.49 $\pm$ 5.61 & --- & --- & --- & --- \\
+\texttt{Taiji-Chunked} (W7, aliased) & 74.67 $\pm$ 11.11 & 45.27 $\pm$ 25.73 & --- & 0.1111 & 1.3447 $\pm$ 0.1101 & 0.4560 $\pm$ 0.0343 \\
+\texttt{Taiji-SSM} (parallel, W6) & 76.86 $\pm$ 4.51 & 56.72 $\pm$ 12.53 & --- & 0.1109 & 1.2681 $\pm$ 0.0495 & 0.5283 $\pm$ 0.0232 \\
+\texttt{TaijiPLL} (Triton diag., W8) & 70.23 $\pm$ 4.20 & 50.39 $\pm$ 4.81 & --- & 0.1106 & 1.2657 $\pm$ 0.0269 & 0.5342 $\pm$ 0.0124 \\
+\textbf{\texttt{Taiji-Continuous}} (dense $SO(2)$) & \textbf{88.59} $\pm$ 0.36 & \textbf{82.75} $\pm$ 0.59 & 86.20 $\pm$ 0.66 & \textbf{0.0599} & \textbf{1.0949} $\pm$ 0.0254 & \textbf{0.5758} $\pm$ 0.0086 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Key findings (Table~\ref{tab:small_dynamics}).}
+\begin{itemize}
+    \item \textbf{Unitary $SO(2)$ rotation drives OOD extrapolation:} On Task B $4\times$ OOD, \texttt{Taiji-Continuous} reaches \textbf{88.59\%} ($82.75\%$ tail), outperforming every recurrent, attention, and SSM baseline by $+15.8$ to $+28.7$ percentage points overall ($+26.0$ to $+34.1$ pts on the tail). Removing $SO(2)$ rotation at identical width (\texttt{Taiji-Cont-NoRot}) collapses tail accuracy from $82.75\%$ to $50.26\%$ (pure chance). Official \texttt{Mamba-2} collapses to $59.91\%$ ($49.61\%$ tail), empirically confirming real-diagonal SSM blindness to hidden cyclic reversals.
+    \item \textbf{Role of \emph{Wu Ji Bi Fan} $\alpha r^2$:} Ablating $\alpha$ (\texttt{Taiji-Cont-NoSat}) leaves mean Task B accuracy high ($87.44\%$) but inflates tail standard deviation $9.5\times$ ($\pm 5.61\%$ vs.\ $\pm 0.59\%$), and increases 120-step noisy coupled-motion rollout MSE from $0.0018 \pm 0.0003$ to $0.0033 \pm 0.0017$ (vs.\ GRU $0.0053$, Transformer $0.0363$, LSTM $0.0013$). Conversely, on discrete non-Abelian $S_4$ permutation composition ($T=256$, $10.7\times$ OOD), \texttt{Taiji-Cont-NoSat} reaches $98.55\%$ (matching GRU $99.00\%$ and LSTM $99.34\%$, while \texttt{Taiji-Cont-NoRot} drops to $44.98\%$ and Transformer collapses to $2.50\%$), whereas ungated $\alpha r^2$ causes slight static-hold phase drift ($93.88\%$). Thus $\alpha r^2$ acts as a continuous-cycle variance stabilizer, not a universal win on discrete static holds.
+    \item \textbf{Confounder-controlled 150K Char LM:} On 2-layer Tiny Shakespeare (150K params, 3 seeds), \texttt{Taiji-Continuous} achieves $2.2997$ BPC ($T=128$) / $2.3325$ BPC ($T=512$), beating \texttt{GRU-ResLN} ($2.3192 / 2.3522$), \texttt{LSTM-ResLN} ($2.3526 / 2.3840$), \texttt{Taiji-Cont-NoRot} ($2.3232 / 2.3525$), and \texttt{TinyTransformer} ($2.4807 / 4.3403$).
+    \item \textbf{Diagonal vs.\ Cross-Channel Phase Coupling:} Diagonal Triton \texttt{TaijiPLL} beats official \texttt{Mamba-2} by $+10.3$ pts on Task B ($70.23\%$ vs.\ $59.91\%$, $2.62\times$ faster per warm seed after excluding Mamba-2's 71s cold JIT compile) and beats \texttt{Mamba-2} on every seed of UCI HAR walking ($\cos = 0.5342$ vs.\ $0.4713$, $2.45\times$ faster warm), while the remaining gap to dense \texttt{Taiji-Continuous} ($88.59\%$ / $0.5758$) isolates \emph{cross-channel phase coupling} ($W_h$) as the key ingredient for deep multi-frequency phase locking.
+\end{itemize}
+
+\subsection{Wave 6: Real-World Human Motion (UCI HAR IMU and RepCoach Video Pose)}
+\label{sec:exp_motion}
+
+On the 30-subject UCI HAR 6-axis smartphone accelerometer/gyroscope benchmark~\cite{anguita2013ucihar} (Table~\ref{tab:small_dynamics} and Figure~\ref{fig:wave6_motion}), \texttt{Taiji-Continuous} achieves the \#1 score across all 9 architectures in Table~\ref{tab:small_dynamics} (and all 10 including \texttt{TaijiSSM-NoRot}) on 32-step closed-loop human walking rollouts ($\text{MSE}_1=0.0599$, $\text{MSE}_{32}=1.0949$, waveform cosine $0.5758$), while 6-class activity classification ties LSTM ($91.09\%$ vs.\ $91.41\%$; \texttt{TaijiSSM-NoRot} leads overall at $91.66\%$). On real 2D skeleton trajectories from goblet-squat videos under cross-viewpoint shift (training on 2 side/angled cameras, evaluating 40-step closed-loop rollouts on an unseen front-facing camera), \texttt{Taiji-SSM} leads all recurrent/SSM architectures on hip-depth cycle phase tracking ($\cos = 0.4418$ vs.\ LSTM $0.2424$, GRU $0.2359$, \texttt{TaijiSSM-NoRot} $0.3183$), though its unconstrained linear output projection overshoots amplitude ($\text{MSE}_{40}=2.6667$ vs.\ Transformer $1.3373$, LSTM $1.4041$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig3_wave6_ssm_motion.png}
+\caption{\textbf{Wave 6 parallel-scan speedup and real human motion benchmarks.} \emph{Top-Left:} Task B $4\times$ OOD accuracy (3 seeds). \emph{Top-Right:} 800K \texttt{enwik8} speed--BPC frontier (2 seeds; $O(\log T)$ \texttt{Taiji-SSM} on MPS vs.\ CPU \texttt{Taiji-4L-ResLN}). \emph{Bottom-Left:} UCI HAR 32-step walking IMU rollout (3 seeds; \texttt{Taiji-Continuous} \#1). \emph{Bottom-Right:} Cross-viewpoint goblet-squat phase tracking (3 seeds).}
+\label{fig:wave6_motion}
+\end{figure}
+
+\subsection{Waves 4--5 \& 7: 800K Hybrid LMs and Litmus Test vs.\ LRU \& Differential Transformer}
+\label{sec:exp_litmus}
+
+Scaling to 4-layer $\approx 800\text{K}$-parameter models on single-epoch 20\,MB \texttt{enwik8} ($T=128$ ID, $T=512$ $4\times$ OOD, 2 seeds):
+\begin{itemize}
+    \item \texttt{Taiji-SSM-4L} ($2.1717$ / $2.1199$ BPC, $61.5\text{s}$ MPS) beats published \texttt{LRU-4L}~\cite{orvieto2023lru} ($2.2957$ / $2.2345$ BPC, $52.8\text{s}$ MPS) by $-0.124$ BPC ID and $-0.115$ BPC OOD at comparable speed.
+    \item Interleaving \texttt{Taiji} with attention (\texttt{Hybrid-Taiji-Ying}, $2.1394$ / $2.1236$ BPC) beats \texttt{Hybrid-Taiji-Attn} ($2.1453$ / $2.1303$), statistically ties \texttt{Hybrid-GRU-Attn} ($2.1371$ / $2.1244$), and beats published \texttt{Hybrid-Taiji-Diff} (Differential Transformer, $2.1423$ / $2.1955$) on both seeds at both lengths ($-0.072$ BPC OOD advantage). Pure \texttt{Transformer-Diff} diverges sharply at $4\times$ length ($4.0056$ BPC vs.\ \texttt{Transformer-Std} $3.7524$).
+    \item \textbf{Chunking negative result:} \texttt{Taiji-Chunked} suffers severe boundary phase aliasing on Task B ($74.67\% \pm 11.11\%$ overall, $45.27\% \pm 25.73\%$ tail: seed 1 hit $90.03\%$ overall / $81.59\%$ tail while seeds 0 and 2 phase-inverted to $25.12\%$ and $29.10\%$ tail), UCI HAR ($\cos=0.4560$), and \texttt{enwik8} ($2.2704 / 2.2362$), motivating our per-step Triton kernel.
+\end{itemize}
+
+\subsection{Diagnostic Litmus Test of \emph{Ying} Attention: Proactive Interference \& Associative Recall}
+\label{sec:exp_ying_diag}
+
+To isolate \emph{how} Dual-Polarity \emph{Ying} Attention differs mechanistically from Differential Transformer~\cite{ye2025difftransformer} and Cog Attention~\cite{lv2025cogattention}, we evaluate five strictly parameter-matched attention variants---Standard RoPE, Differential Attention, Cog Attention ($\mathrm{sign}(S)\,\mathrm{softmax}(|S|)V$), \texttt{Ying-NoJ} ($\mathrm{RMSNorm}(\mathrm{softmax}(+S)V + \lambda_h\mathrm{softmax}(-S)V)$ with $\lambda_0=0$), and \texttt{Ying-J} (with symplectic $J$)---on both Pure 4-layer Transformers and \texttt{Hybrid-TaijiSSM-4L} backbones across 3 seeds on three diagnostic benchmarks (Figure~\ref{fig:track_a_ying} and Table~\ref{tab:track_a}):
+\begin{enumerate}
+    \item \textbf{Proactive Interference (\texttt{PI-KV}, $\approx 500\text{K}$):} Repeated key overwrites ($T=160$ ID, $T=320$ $2\times$ OOD), measuring exact latest-value retrieval accuracy and \emph{stale-ghost} error rate (retrieving an overwritten value).
+    \item \textbf{Multi-Query Associative Recall (\texttt{MQAR}, $\approx 500\text{K}$)~\cite{arora2024zoology}:} Key--value retrieval under distractors ($T=160$ ID, $T=320$ $2\times$ OOD).
+    \item \textbf{1.5M Short-Horizon \texttt{enwik8} Control (Figure~\ref{fig:track_a_ying}, left):} 600-step check ($T=256$ ID, $T=1024$ $4\times$ OOD) evaluating the same per-head RMSNorm + $\lambda_0=0$ configuration on byte-level LM.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Controlled diagnostic of Dual-Polarity \emph{Ying} Attention ($\approx 500\text{K}$ params, 3 seeds, \texttt{Hybrid-TaijiSSM} backbone).} Both \texttt{Ying-J} and \texttt{Ying-NoJ} slash stale-memory ghosts by $2.6\times$ vs.\ Differential Transformer and beat both ICLR 2025 baselines at $2\times$ OOD length.}
+\label{tab:track_a}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+& \multicolumn{3}{c}{\textbf{Proactive Interference (\texttt{PI-KV})}} & \multicolumn{2}{c}{\textbf{Associative Recall (\texttt{MQAR})}} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-6}
+\textbf{Hybrid-TaijiSSM + Attn} & ID $T=160$ $\uparrow$ & $2\times$ OOD $T=320$ $\uparrow$ & OOD Ghosts $\downarrow$ & ID $T=160$ $\uparrow$ & $2\times$ OOD $T=320$ $\uparrow$ \\
+\midrule
+\texttt{Std} (RoPE) & 39.26 $\pm$ 31.26\% & 37.71 $\pm$ 31.34\% & 32.67\% & 6.79 $\pm$ 0.87\% & 5.76 $\pm$ 0.32\% \\
+\texttt{Cog} (ICLR 2025) & 18.68 $\pm$ 2.31\% & 17.87 $\pm$ 2.89\% & 40.61\% & 7.06 $\pm$ 0.10\% & 6.58 $\pm$ 0.22\% \\
+\texttt{Diff} (ICLR 2025) & \textbf{99.71} $\pm$ 0.10\% & 93.95 $\pm$ 1.29\% & 4.51\% & 99.90 $\pm$ 0.07\% & 82.53 $\pm$ 3.57\% \\
+\texttt{Ying-NoJ} (ablation, $J=I$) & 99.51 $\pm$ 0.30\% & \textbf{97.95} $\pm$ 0.64\% & \textbf{1.69\%} & 99.93 $\pm$ 0.09\% & \textbf{90.74} $\pm$ 2.04\% \\
+\texttt{Ying-J} (symplectic $J$) & 99.46 $\pm$ 0.30\% & \textbf{97.95} $\pm$ 0.50\% & 1.71\% & \textbf{99.97} $\pm$ 0.05\% & 88.77 $\pm$ 2.46\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig4_track_a_ying_diag.png}
+\caption{\textbf{Diagnostic comparison of \emph{Ying} Attention vs.\ Standard, Differential Transformer (ICLR 2025), and Cog Attention (ICLR 2025).} \emph{Center \& Right:} On Hybrid-SSM backbones (bottom row), Dual-Polarity \emph{Ying} achieves 97.95\% $2\times$ OOD PI-KV and 88.8--90.7\% $2\times$ OOD MQAR, while the \texttt{Ying-NoJ} ablation isolates opposite-polarity $\mathrm{softmax}(-S)$ plus per-head normalization as the active driver. \emph{Left:} On 1.5M short-horizon \texttt{enwik8}, per-head RMSNorm with $\lambda_0=0$ slightly trails \texttt{Std} ($2.582$--$2.588$ vs.\ $2.524$ OOD), contrasting with un-RMSNorm'd \emph{Ying} ($\lambda_0=0.20$) winning 3/3 seeds at 16M scale (Table~\ref{tab:wave8_enwik8}).}
+\label{fig:track_a_ying}
+\end{figure}
+
+Table~\ref{tab:track_a} and Figure~\ref{fig:track_a_ying} uncover three decisive results. First, on \texttt{Hybrid-TaijiSSM}, \emph{Ying} outperforms Differential Transformer by $+4.00$ pts on $2\times$ OOD \texttt{PI-KV} ($97.95\%$ vs.\ $93.95\%$, cutting stale-memory ghosts from $4.51\%$ to $1.69$--$1.71\%$) and by $+6.24$ to $+8.21$ pts on $2\times$ OOD \texttt{MQAR} ($88.77$--$90.74\%$ vs.\ $82.53\%$), whereas standard RoPE ($37.71\%$ / $5.76\%$) and Cog Attention ($17.87\%$ / $6.58\%$) fail to learn overwrite suppression reliably at this depth. Second, comparing \texttt{Ying-NoJ} against \texttt{Ying-J} shows virtually identical performance on \texttt{PI-KV} ($97.95\%$ vs.\ $97.95\%$) and a slight edge for \texttt{Ying-NoJ} on \texttt{MQAR} ($90.74\%$ vs.\ $88.77\%$), cleanly isolating \textbf{opposite-polarity $\mathrm{softmax}(-S)$ coupled with per-head normalization}---not exclusively $J$---as the active mechanism suppressing stale interference. Third, on the 1.5M short-horizon \texttt{enwik8} control (Figure~\ref{fig:track_a_ying}, left), adding per-head RMSNorm with $\lambda_0=0$ slightly regresses LM BPC relative to \texttt{Std} ($2.394$ ID / $2.582$--$2.588$ OOD vs.\ $2.374$ / $2.524$), whereas omitting per-head RMSNorm with $\lambda_0=0.20$ yields consistent LM OOD gains across Waves 4, 5, 7, and 8.
+
+\subsection{Wave 8: 16M-Parameter 8-Layer Official \texttt{enwik8} Scaling on NVIDIA Hopper}
+\label{sec:exp_wave8}
+
+Finally, we scale $20\times$ to 8-layer $\approx 16\text{M}$-parameter language models trained in \texttt{bf16} on Modal NVIDIA Hopper GPUs (H100/H200) on the official 100\,MB \texttt{enwik8} dataset~\cite{mahoney2011enwik8} (90M train / 5M dev / 5M test). Each run trains for 3,500 steps ($B=32$, $T=512$: $57.3\text{M}$ training bytes sampled with replacement, $<0.64$ epochs) and evaluates on held-out test splits at $T=512$ (ID) and $T=2048$ ($4\times$ OOD). We include a complete $2\times 2$ hybrid factorial over backbone $\{\texttt{Mamba2}, \texttt{TaijiPLL}\} \times \text{attention } \{\texttt{Std}, \texttt{Ying}\}$ alongside pure \texttt{Transformer-Std}, \texttt{Transformer-Diff}, official \texttt{Mamba2-8L} (\texttt{mamba-ssm 2.3.2.post1} + \texttt{causal-conv1d 1.7.0}), and Triton \texttt{TaijiPLL-8L}. To exclude one-time cold Triton/CUDA JIT compilation overhead ($\approx 70\text{s}$ on \texttt{mamba-ssm}'s first step in fresh containers), throughput in Table~\ref{tab:wave8_enwik8} is measured in a dedicated warm steady-state Hopper benchmark (10 warmup steps + 40 timed forward--backward--AdamW steps at identical $B=32, T=512$, \texttt{bf16}).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Wave 8: Official 100\,MB \texttt{enwik8} ($\approx 16\text{M}$ params, 8 layers, 3 seeds, NVIDIA Hopper \texttt{bf16}).} Warm steady-state training throughput measured over 40 steps after 10 warmup steps (forward + backward + AdamW, excluding cold JIT compilation). Lower BPC is better.}
+\label{tab:wave8_enwik8}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Model (8L, $\approx 16\text{M}$)} & \textbf{Params} & \textbf{$d_{\text{model}}$} & \textbf{Warm tok/s} $\uparrow$ & \textbf{Test BPC $T=512$} $\downarrow$ & \textbf{Test BPC $T=2048$ ($4\times$ OOD)} $\downarrow$ \\
+\midrule
+\texttt{Transformer-Std} (RoPE) & 16,036,096 & 512 & \textbf{762,687} & 1.4705 $\pm$ 0.0032 & 2.2266 $\pm$ 0.0480 \\
+\texttt{Transformer-Diff} (ICLR 2025) & 16,038,144 & 512 & 476,460 & 1.4702 $\pm$ 0.0002 & 2.8980 $\pm$ 0.0669 \\
+\texttt{Mamba2-8L} (official CUDA) & 16,139,816 & 560 & 452,085 & 1.5125 $\pm$ 0.0143 & 1.4828 $\pm$ 0.0175 \\
+\texttt{TaijiPLL-8L} (Triton PLL) & 16,296,448 & 576 & 623,364 & 1.6399 $\pm$ 0.0014 & 1.6403 $\pm$ 0.0008 \\
+\midrule
+\texttt{Hybrid-Mamba2-Attn} & 16,112,512 & 512 & 594,574 & \textbf{1.4167} $\pm$ 0.0025 & 1.3941 $\pm$ 0.0041 \\
+\texttt{Hybrid-Mamba2-Ying} & 16,112,544 & 512 & 575,047 & 1.4171 $\pm$ 0.0032 & \textbf{1.3919} $\pm$ 0.0101 \\
+\texttt{Hybrid-TaijiPLL-Std} & 16,048,896 & 512 & \textbf{713,475} & 1.4189 $\pm$ 0.0011 & 1.4075 $\pm$ 0.0030 \\
+\textbf{\texttt{Hybrid-TaijiPLL-Ying}} & 16,048,928 & 512 & 647,678 & 1.4182 $\pm$ 0.0027 & 1.4007 $\pm$ 0.0035 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig5_wave8_modal_h100.png}
+\caption{\textbf{Wave 8 Modal Hopper validation (16M \texttt{enwik8} + 45K dynamics).} \emph{Panel A:} Warm steady-state speed--quality Pareto frontier showing \texttt{Hybrid-TaijiPLL-Ying} achieving near-Mamba-2 OOD BPC ($1.401$ vs.\ $1.394$) at $1.09\times$--$1.13\times$ higher throughput (and \texttt{Hybrid-TaijiPLL-Std} at $1.20\times$). \emph{Panel B:} $2\times 2$ hybrid factorial across ID and $4\times$ OOD. \emph{Panel C:} Small-scale dynamics comparing official \texttt{Mamba-2}, \texttt{LRU}, \texttt{LSTM}, Triton \texttt{TaijiPLL}, and dense \texttt{Taiji-Continuous}.}
+\label{fig:wave8_h100}
+\end{figure}
+
+\paragraph{Key findings (Table~\ref{tab:wave8_enwik8} and Figure~\ref{fig:wave8_h100}).}
+\begin{enumerate}
+    \item \textbf{Pareto-frontier speed and OOD quality:} \texttt{Hybrid-TaijiPLL-Ying} achieves $1.4182$ BPC (ID) and $1.4007$ BPC ($4\times$ OOD $T=2048$), beating pure RoPE Transformer by $-0.052$ ID / $-0.826$ OOD and Differential Transformer by $-0.052$ ID / $-1.497$ OOD. Compared with official \texttt{Hybrid-Mamba2-Attn} ($1.4167 / 1.3941$), it matches ID BPC within $0.0015$ and OOD within $0.0066$ while training \textbf{1.09$\times$ faster} in warm steady state ($648\text{K}$ vs.\ $595\text{K}$ tok/s, and \textbf{1.13$\times$} vs.\ \texttt{Hybrid-Mamba2-Ying} $575\text{K}$); \texttt{Hybrid-TaijiPLL-Std} runs \textbf{1.20$\times$ faster} ($713\text{K}$ tok/s), and standalone \texttt{TaijiPLL-8L} runs \textbf{1.38$\times$ faster} than official \texttt{Mamba2-8L} ($623\text{K}$ vs.\ $452\text{K}$ tok/s).
+    \item \textbf{Paired \emph{Ying} OOD improvement at 16M scale:} Adding just $+32$ scalar parameters to \texttt{Hybrid-TaijiPLL-Std} improves $4\times$ OOD BPC on \textbf{all 3/3 paired seeds} ($-0.0075, -0.0066, -0.0062$; mean $-0.0068$ BPC) with zero ID regression ($-0.0006$). Adding \emph{Ying} to official Mamba-2 (\texttt{Hybrid-Mamba2-Ying}) yields the lowest overall OOD BPC ($1.3919$, winning 2/3 seeds: $-0.0105, -0.0002, +0.0039$), confirming backbone-agnostic compatibility.
+    \item \textbf{Why standalone \texttt{TaijiPLL-8L} trails \texttt{Mamba2-8L}---and why hybridization eliminates the gap:} Pure \texttt{TaijiPLL-8L} ($1.6399 / 1.6403$, $1.38\times$ faster than \texttt{Mamba2-8L}) trails pure \texttt{Mamba2-8L} ($1.5125 / 1.4828$) by $0.127$ BPC because each \texttt{TaijiPLL} channel carries a single 2D complex angle ($N=2$ real state dims), whereas Mamba-2 maintains $d_{\text{state}}=64$ associative memory slots per head ($32\times$ larger associative capacity). Interleaving \texttt{TaijiPLL} 1:1 with attention supplies global associative retrieval via attention while \texttt{TaijiPLL} supplies fast continuous-phase state tracking, collapsing the $0.127$ BPC gap to $0.0015$ BPC at higher steady-state Hopper speed.
+\end{enumerate}
+
+%==============================================================================
+\section{Related Work}
+%==============================================================================
+
+\paragraph{Unitary RNNs and Complex SSMs.}
+Unitary Evolution RNNs~\cite{arjovsky2016unitary} introduced complex norm-preserving transitions to mitigate vanishing gradients; LRU~\cite{orvieto2023lru} popularized diagonal complex linear recurrences with parallel scans. \texttt{Taiji-Continuous} and \texttt{TaijiPLL} differ by introducing \emph{input- and state-dependent} $SO(2)$ phase velocities with amplitude-coupled saturation drift ($\alpha r^2$), enabling closed-loop phase locking that linear open-loop SSMs (LRU, Mamba~\cite{gu2023mamba}, Mamba-2~\cite{dao2024mamba2}) lack on nonlinear cyclic tasks~\cite{merrill2024illusion}.
+
+\paragraph{Dual-Branch and Negative-Weight Attention.}
+Differential Transformer~\cite{ye2025difftransformer} subtracts two independently projected softmax maps to cancel attention noise, doubling QK projections and adding sub-layer RMSNorm; Cog Attention~\cite{lv2025cogattention} uses $\mathrm{sign}(S)\,\mathrm{softmax}(|S|)$ to allow negative weights. \emph{Ying} Attention instead pairs standard $\mathrm{softmax}(+S)$ with its exact opposite-polarity softmax $\mathrm{softmax}(-S)$ over the \emph{same} $Q, K$ projections using only $H$ extra scalars per layer, running natively inside FlashAttention-2 and avoiding Differential Transformer's $4\times$ OOD degradation.
+
+%==============================================================================
+\section{Limitations and Future Work}
+\label{sec:limitations}
+%==============================================================================
+
+We highlight four honest limitations revealed by our experiments:
+\begin{enumerate}
+    \item \textbf{Standalone associative capacity:} Pure \texttt{TaijiPLL-8L} uses $N=2$ real state dimensions per channel and trails \texttt{Mamba2-8L} ($d_{\text{state}}=64$) without interleaved attention. Expanding \texttt{TaijiPLL} to multi-oscillator banks per head ($K$ coupled $SO(2)$ rings) is a natural extension.
+    \item \textbf{Diagonal vs.\ block-coupled Triton kernels:} Per-pair diagonal \texttt{TaijiPLL} achieves $623\text{K}$--$713\text{K}$ warm tok/s on Hopper and beats Mamba-2 on Task B and UCI HAR, but trails dense \texttt{Taiji-Continuous} on Task B ($70.2\%$ vs.\ $88.6\%$). Fusing small $4\times 4$ or $8\times 8$ block-coupled phase feedback inside Triton shared memory should recover cross-channel phase locking at near-diagonal speed.
+    \item \textbf{Scale ceiling of current validation:} Our largest cloud runs are 16M parameters on \texttt{enwik8} (57.3M training bytes sampled, 3 seeds). Validating \texttt{Hybrid-TaijiPLL-Ying} at 125M--350M parameters on subword tokens (e.g., FineWeb-Edu) remains future work.
+    \item \textbf{Discrete static-hold gating of $\alpha r^2$:} Ungated $\alpha r^2$ stabilizes continuous cycles but causes mild drift on discrete static-hold automata ($S_4$: $93.88\%$ vs.\ $\alpha=0$ $98.55\%$). Input-gating $\alpha$ (zeroing drift on idle steps) is a straightforward fix.
+\end{enumerate}
+
+%==============================================================================
+\section{Conclusion}
+%==============================================================================
+
+Translating \emph{I Ching} polarity-change geometry into rigorous, parameter-matched neural experiments yields three concrete findings: (1)~lifting scalar sign-flipping off the 1D real line onto a unitary 2D $SO(2)$ circle eliminates the zero-crossing dead zone and enables strong $4\times$ OOD cyclic state tracking and real human gait forecasting; (2)~keeping per-pair closed-loop nonlinear $SO(2)$ recurrence inside GPU SRAM registers via a custom Triton kernel (\texttt{TaijiPLL}) lets 1:1 hybrids match official \texttt{Hybrid-Mamba2-Attn} on 16M \texttt{enwik8} at $1.09\times$--$1.20\times$ higher warm steady-state Hopper throughput ($1.38\times$ standalone); and (3)~FlashAttention-compatible Dual-Polarity \emph{Ying} Attention adds just $H$ scalars per layer yet improves $4\times$ OOD language modeling and surpasses both Differential Transformer and Cog Attention on $2\times$ OOD proactive interference and associative recall. All code, Triton kernels, unit tests, and reproduction scripts are released under the MIT license.
+
+\paragraph{AI-Assistance Disclosure.}
+Generative AI coding and writing assistants were used to help implement experimental scripts, Triton CUDA kernels, visualization code, and manuscript drafts. All hypotheses, experimental design choices, verification checks, and final claims were directed and reviewed by the human author, and every reported metric, table entry, and analytical backward equation was verified directly against reproducible experimental logs and executable unit/gradient checks.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+%==============================================================================
+\appendix
+\section{Exact Analytical Reverse-Mode Adjoint of the Triton \texttt{TaijiPLL} Kernel}
+\label{app:triton_bwd}
+%==============================================================================
+
+For a fixed batch item $b$ and channel pair $p$, the forward recurrence stores $(s_t, c_t)$ for $t = 0,\dots,T-1$ with initial state $(s_{-1}, c_{-1}) = (h_{0,s}, h_{0,c})$:
+\begin{align*}
+r_t^2 &= s_{t-1}^2 + c_{t-1}^2, \qquad
+\phi_t = g_{\phi,t} + w_s s_{t-1} + w_c c_{t-1} + \alpha r_t^2, \\
+s_{\text{rot},t} &= \cos\phi_t\, s_{t-1} - \sin\phi_t\, c_{t-1}, \qquad
+c_{\text{rot},t} = \sin\phi_t\, s_{t-1} + \cos\phi_t\, c_{t-1}, \\
+s_t &= (1 - z_t) s_{\text{rot},t} + z_t \tilde{s}_t, \qquad
+c_t = (1 - z_t) c_{\text{rot},t} + z_t \tilde{c}_t.
+\end{align*}
+Scanning backward from $t = T-1$ down to $0$ with incoming upstream gradients $(\bar{s}_t, \bar{c}_t) = (\partial \mathcal{L}/\partial s_t + \bar{s}_{\text{next}},\, \partial \mathcal{L}/\partial c_t + \bar{c}_{\text{next}})$ and $d_t = 1 - z_t$:
+\begin{align*}
+\bar{\tilde{s}}_t &= z_t \bar{s}_t, \qquad \bar{\tilde{c}}_t = z_t \bar{c}_t, \qquad
+\bar{z}_t = \bar{s}_t (\tilde{s}_t - s_{\text{rot},t}) + \bar{c}_t (\tilde{c}_t - c_{\text{rot},t}), \\
+\bar{s}_{\text{rot},t} &= d_t \bar{s}_t, \qquad \bar{c}_{\text{rot},t} = d_t \bar{c}_t, \qquad
+\bar{\phi}_t = -\bar{s}_{\text{rot},t} c_{\text{rot},t} + \bar{c}_{\text{rot},t} s_{\text{rot},t}, \\
+\bar{g}_{\phi,t} &= \bar{\phi}_t, \qquad
+\bar{w}_s \mathrel{+}= \bar{\phi}_t s_{t-1}, \qquad
+\bar{w}_c \mathrel{+}= \bar{\phi}_t c_{t-1}, \qquad
+\bar{\alpha} \mathrel{+}= \bar{\phi}_t r_t^2, \\
+\bar{s}_{\text{next}} &= (\cos\phi_t\,\bar{s}_{\text{rot},t} + \sin\phi_t\,\bar{c}_{\text{rot},t}) + \bar{\phi}_t (w_s + 2\alpha s_{t-1}), \\
+\bar{c}_{\text{next}} &= (-\sin\phi_t\,\bar{s}_{\text{rot},t} + \cos\phi_t\,\bar{c}_{\text{rot},t}) + \bar{\phi}_t (w_c + 2\alpha c_{t-1}).
+\end{align*}
+At $t=0$, $(\bar{h}_{0,s}, \bar{h}_{0,c}) = (\bar{s}_{\text{next}}, \bar{c}_{\text{next}})$. Accumulating $(\bar{w}_s, \bar{w}_c, \bar{\alpha}, \bar{h}_{0,s}, \bar{h}_{0,c})$ per batch element into a $(B, P)$ buffer avoids cross-block atomic contention and reduces cleanly across $B$ in PyTorch.
+
+\end{document}

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "taiji-ssm"
+version = "0.1.0"
+description = "Unitary SO(2) Phase-Locked Recurrence (TaijiPLL / Taiji-SSM) and Dual-Polarity Ying Attention"
+authors = [{ name = "Ju-un (Julian) Park" }]
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.3.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+triton = ["triton>=3.0.0"]
+dev = ["pytest>=8.0", "matplotlib>=3.8"]
+
+[tool.setuptools.packages.find]
+include = ["taiji_ssm*"]
