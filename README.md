@@ -1,8 +1,10 @@
 # Taiji-SSM & Dual-Polarity Ying Attention
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24691268.svg)](https://doi.org/10.5281/zenodo.24691268)
+
 **Unitary $SO(2)$ Phase-Locked Recurrence and Opposite-Polarity Attention for Extrapolative Sequence Modeling**
 
-> **Paper:** See [`paper/main.pdf`](paper/main.pdf) (LaTeX source in [`paper/main.tex`](paper/main.tex)).
+> **Paper:** See [`paper/main.pdf`](paper/main.pdf) (LaTeX source in [`paper/main.tex`](paper/main.tex)) | **Zenodo Archive / DOI:** https://doi.org/10.5281/zenodo.24691268
 
 This repository contains the standalone PyTorch + Triton implementation, unit tests, and full 8-wave experimental reproduction suite behind *Taiji-SSM and Dual-Polarity Ying Attention* — an empirical investigation originating from *I Ching* (*Yi Jing*) polarity-transition geometry (*Wu Ji Bi Fan* and *Ying* correspondence) and tested head-to-head against GRU, LSTM, RoPE Transformer, LRU (ICML 2023), Differential Transformer (ICLR 2025), Cog Attention (ICLR 2025), and official CUDA Mamba-2 (ICML 2024).
 
@@ -72,6 +74,21 @@ logits = model(x)  # (4, 512, 256)
 1. **Standalone `TaijiPLL-8L` vs `Mamba2-8L`:** Without interleaved attention, `TaijiPLL-8L` (`1.640 BPC`) trails `Mamba2-8L` (`1.513 / 1.483 BPC`) because it maintains a 2-real-dim complex angle per channel rather than Mamba-2's 64-slot associative state per head. Interleaving 1:1 with attention eliminates the gap (`1.418` vs `1.417` ID) at `1.09×–1.20×` higher warm steady-state Hopper throughput.
 2. **Diagonal vs. Cross-Channel Phase Coupling:** Keeping `TaijiPLL` strictly per-pair diagonal enables the fast SRAM-resident Triton kernel but gives up cross-channel phase coupling (`70.2%` vs dense `Taiji-Continuous` `88.6%` on Task B OOD). Block-coupled Triton kernels are a natural next step.
 3. **Symplectic $J$ and RMSNorm Ablation:** On `PI-KV` and `MQAR`, `Ying-NoJ` matches/edges `Ying-J` (`97.95%` PI-KV; `90.74%` vs `88.77%` MQAR), establishing that opposite-polarity `softmax(-S)` paired with per-head normalization drives the retrieval/anti-interference gains; however, per-head RMSNorm with `lambda_init=0` slightly regresses short-horizon 1.5M LM BPC, whereas omitting per-head RMSNorm (`lambda_init=0.20`) yields consistent LM OOD gains at 16M scale.
+
+## Citation
+
+```bibtex
+@software{park2026taijissm,
+  author       = {Park, Ju-un (Julian)},
+  title        = {Taiji-SSM and Dual-Polarity Ying Attention: Unitary SO(2) Phase-Locked Recurrence and Opposite-Polarity Attention for Extrapolative Sequence Modeling},
+  month        = nov,
+  year         = 2026,
+  publisher    = {Zenodo},
+  version      = {v0.1.0},
+  doi          = {10.5281/zenodo.24691268},
+  url          = {https://doi.org/10.5281/zenodo.24691268}
+}
+```
 
 ## License
 
