@@ -1,0 +1,22 @@
+{
+  "title": "Taiji-SSM and Dual-Polarity Ying Attention: Unitary SO(2) Phase-Locked Recurrence and Opposite-Polarity Attention for Extrapolative Sequence Modeling",
+  "upload_type": "software",
+  "description": "Standalone PyTorch and custom Triton GPU library, unit tests, 8-wave experimental reproduction suite, and arXiv preprint introducing unitary SO(2) phase-locked recurrence (Taiji-Continuous, parallel-scan Taiji-SSM, fused SRAM-resident Triton TaijiPLL) and FlashAttention-compatible Dual-Polarity Ying Attention.",
+  "creators": [
+    {
+      "name": "Park, Ju-un (Julian)",
+      "affiliation": "Independent Researcher"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "state-space models",
+    "unitary recurrence",
+    "SO(2) rotation",
+    "Triton GPU kernel",
+    "dual-polarity attention",
+    "Mamba-2",
+    "length extrapolation",
+    "sequence modeling"
+  ]
+}
